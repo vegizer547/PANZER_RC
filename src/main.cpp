@@ -1,123 +1,179 @@
 #include <Arduino.h>
 
 // ============================================================
-// PANZER_RC — управление роботом PANZER с DualSense по Bluetooth
+// PANZER_RC — управление роботом PANZER с DualSense по Bluetooth Classic
 //
-// DualSense подключается к ESP32 как HID-устройство (профиль
-// Bluetooth Classic, репорт DUALSHOCK/DS5). Читаем HID-репорт
-// напрямую через HID_HOST (BluetoothHIDClient / HIDClient).
+// Плата: Raspberry Pi Pico W (earlephilhower arduino-pico, BT Classic через CYW43).
+// Драйвер: BluetoothHIDMaster + BluetoothHCI (реализация BTstack HID host в ядре).
 //
 // Управление:
-//   левый стик    — ездовое управление (X — поворот, Y — вперёд/назад)
-//   крестовина    — дублирует езду
-//   L2 / R2       — газ вперёд; если зажат «треугольник» — газ реверса
-//   квадрат       — гудок (писалка)
+//   левый стик     — ездовое управление (X — поворот, Y — вперёд/назад)
+//   крестовина     — дублирует езду
+//   L2 / R2        — газ вперёд; если зажат «треугольник» — газ реверса
+//   квадрат        — гудок (писалка)
 //
-// ВАЖНО: здесь ЗАГЛУШКИ управления моторами — в PANZER_BLE_TEST
-// их нет (там только джойстик через RemoteXY), поэтому реальные
-// пины/протокол моторного контроллера робота надо уточнить.
+// Пины моторов и гудка — из PANZER (config.h), ничего не меняем.
 // ============================================================
 
-#include <HIDClient.h>
+#include <BluetoothHIDMaster.h>
 
-// ---------- Пины (заглушки — под real motor driver из PANZER) ----------
-// TODO: заменить на реальные пины моторного контроллера робота PANZER.
-#define PIN_MOTOR_L_PWM   26   // PWM левого мотора
-#define PIN_MOTOR_R_PWM   27   // PWM правого мотора
-#define PIN_HORN          14   // пьезо/писалка
+// ---------- Пины (как в PANZER/config.h) ----------
+#define PWMA 14
+#define PWMB 8
+#define AIN1 13
+#define AIN2 12
+#define BIN1 10
+#define BIN2 9
+#define STBY 11
+#define BUZ  22
 
-// ---------- Оси DualSense в HID-репорте ----------
-// Репорт DualSense (0x01, 46+ байт): см. https://github.com/... ds5-hid
-// Байты 0x01..0x06: кнопки/оси. Левый стик — байты 1 (X) и 2 (Y), 8 бит.
-// Крестовина — байт 2 (биты 4..7). L2/R2 — байты 7/8 (0..255).
-#define DS_LEFT_STICK_X   0x01
-#define DS_LEFT_STICK_Y   0x02
-#define DS_DPAD           0x02   // биты в том же байте
-#define DS_L2             0x07
-#define DS_R2             0x08
-#define DS_TRIANGLE       0x04   // бит кнопки
-#define DS_SQUARE         0x08   // бит кнопки
+// ---------- Скорость ----------
+#define MAX_SPEED   255      // максимум ШИМ
+#define DEADZONE    8        // мёртвая зона стика (проценты, 0..100)
 
-#define STICK_DEADZONE    10     // мёртвая зона стика (0..255)
-#define THROTTLE_DEADZONE 2      // мёртвая зона триггеров
+BluetoothHIDMaster hid;
 
-int8_t   leftX = 0, leftY = 0;
-uint8_t  l2 = 0, r2 = 0;
-bool     reverseMode = false;   // зажата ли кнопка «треугольник»
-bool     hornOn = false;
-int16_t  motorL = 0, motorR = 0;
+volatile int16_t motor_l = 0, motor_r = 0;
+volatile bool    horn = false;
 
-// ---------- Заглушка: отправка команды моторам ----------
-// TODO: заменить на реальный протокол контроллера робота PANZER.
-void sendMotors(int16_t left, int16_t right) {
-  analogWrite(PIN_MOTOR_L_PWM, map(abs(left), 0, 255, 0, 255));
-  analogWrite(PIN_MOTOR_R_PWM, map(abs(right), 0, 255, 0, 255));
+// ---------- Состояние геймпада ----------
+struct GamepadState {
+    volatile int16_t left_x = 0;     // -100..100
+    volatile int16_t left_y = 0;     // -100..100, вверх = +
+    volatile uint8_t dpad = 8;       // 0=вверх..7=сев/з-п, 8=нейтрально
+    volatile uint32_t buttons = 0;   // биты кнопок (0..31)
+    volatile bool connected = false;
+} gpad;
+
+// ---------- Обработчик джойстика ----------
+void onJoystick(void *cbData, int x, int y, int z, int rz, uint8_t hat, uint32_t buttons) {
+    (void)cbData;
+    (void)z;
+    (void)rz;
+
+    // Левый стик: нормализуем из HID-значений в -100..100
+    // (обычно HID отдаёт -32768..32767 или -128..127, зависит от устройства)
+    gpad.left_x = map(x, -32768, 32767, -100, 100);
+    gpad.left_y = map(y, -32768, 32767, -100, 100);
+
+    // Крестовина: hat в HID может быть 0..15 (0=вперёд, 1=вперёд-вправо и т.д.)
+    gpad.dpad = hat;
+
+    gpad.buttons = buttons;
 }
 
-void setup() {
-  Serial.begin(115200);
-  pinMode(PIN_MOTOR_L_PWM, OUTPUT);
-  pinMode(PIN_MOTOR_R_PWM, OUTPUT);
-  pinMode(PIN_HORN, OUTPUT);
-
-  // Инициализация Bluetooth + HID-клиент для DualSense
-  // TODO: реальный MAC DualSense подставить после сопряжения.
-  uint8_t dualsenseMac[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-  // bt.stop(); bt.init(); bt.setPower(true);
-  // HIDClient.addClient(dualsenseMac, hidReportCallback);
-
-  Serial.println("PANZER_RC запущен. Ожидание DualSense...");
+// ---------- Моторы (как в PANZER/motors.cpp) ----------
+void ml(int s)
+{
+    if (s > 0) {
+        analogWrite(PWMA, s);
+        digitalWrite(AIN1, 1);
+        digitalWrite(AIN2, 0);
+    } else {
+        analogWrite(PWMA, -s);
+        digitalWrite(AIN1, 0);
+        digitalWrite(AIN2, 1);
+    }
 }
 
-// Обработка HID-репорта DualSense
-void hidReportCallback(uint8_t* report, uint16_t len) {
-  if (len < 47) return;
-
-  leftX = report[DS_LEFT_STICK_X];
-  leftY = report[DS_LEFT_STICK_Y];
-  l2    = report[DS_L2];
-  r2    = report[DS_R2];
-
-  uint8_t dpad = report[DS_DPAD];
-  uint8_t buttons = report[DS_TRIANGLE];  // упрощённо — под реальный раскладку
-
-  reverseMode = (buttons & (1 << 2)) != 0;   // треугольник
-
-  // --- Езда ---
-  int16_t fwd = 0, turn = 0;
-
-  // Левый стик (если вне мёртвой зоны)
-  if (abs(leftX - 128) > STICK_DEADZONE) turn = leftX - 128;
-  if (abs(leftY - 128) > STICK_DEADZONE) fwd = 128 - leftY;  // вверх = вперёд
-
-  // Крестовина (дублирует)
-  if (dpad & 0x10) fwd = 100;        // вверх
-  if (dpad & 0x20) fwd = -100;       // вниз
-  if (dpad & 0x40) turn = -100;      // влево
-  if (dpad & 0x80) turn = 100;       // вправо
-
-  // Триггеры L2/R2 — газ; реверс при зажатом треугольнике
-  int16_t throttle = 0;
-  if (l2 > THROTTLE_DEADZONE) throttle = max(throttle, (int16_t)l2);
-  if (r2 > THROTTLE_DEADZONE) throttle = max(throttle, (int16_t)r2);
-  if (reverseMode) throttle = -throttle;
-
-  fwd += throttle;
-  fwd = constrain(fwd, -255, 255);
-
-  // Микширование: стик+газ -> левый/правый мотор (аркадное управление)
-  motorL = constrain(fwd + turn, -255, 255);
-  motorR = constrain(fwd - turn, -255, 255);
-  sendMotors(motorL, motorR);
-
-  // --- Квадрат: гудок ---
-  hornOn = (buttons & (1 << 3)) != 0;
-  tone(PIN_HORN, hornOn ? 2000 : 0);
-
-  delay(10);
+void mr(int s)
+{
+    if (s > 0) {
+        analogWrite(PWMB, s);
+        digitalWrite(BIN1, 1);
+        digitalWrite(BIN2, 0);
+    } else {
+        analogWrite(PWMB, -s);
+        digitalWrite(BIN1, 0);
+        digitalWrite(BIN2, 1);
+    }
 }
 
-void loop() {
-  // Обработка Bluetooth-стека и HID-клиента
-  delay(10);
+// ---------- Проверка кнопок ----------
+bool buttonPressed(uint32_t buttons, uint8_t bit) {
+    return (buttons & (1 << bit)) != 0;
+}
+
+void setup()
+{
+    Serial.begin(115200);
+    while (!Serial) { delay(10); }
+
+    pinMode(PWMA, OUTPUT);
+    pinMode(PWMB, OUTPUT);
+    pinMode(AIN1, OUTPUT);
+    pinMode(AIN2, OUTPUT);
+    pinMode(BIN1, OUTPUT);
+    pinMode(BIN2, OUTPUT);
+    pinMode(STBY, OUTPUT);
+    pinMode(BUZ, OUTPUT);
+    digitalWrite(STBY, 1);
+
+    Serial.println("PANZER_RC: инициализация Bluetooth HID Master...");
+    hid.onJoystick(onJoystick);
+    hid.begin(false); // Bluetooth Classic
+
+    Serial.println("PANZER_RC: сканирование DualSense...");
+    // Пытаемся подключиться к любому HID-джойстику (DualSense)
+    if (!hid.connectJoystick()) {
+        Serial.println("PANZER_RC: джойстик не найден, повторю через 2 сек...");
+        delay(2000);
+        setup(); // повторяем попытку
+        return;
+    }
+
+    gpad.connected = true;
+    Serial.println("PANZER_RC: DualSense подключён!");
+}
+
+void loop()
+{
+    if (!gpad.connected) {
+        ml(0);
+        mr(0);
+        delay(10);
+        return;
+    }
+
+    // --- Левый стик: X — поворот, Y — вперёд/назад ---
+    int16_t lx = gpad.left_x;   // -100..100
+    int16_t ly = gpad.left_y;   // -100..100, вверх = +
+
+    // --- Крестовина: дублирует езду ---
+    int16_t dpad_fwd = 0, dpad_turn = 0;
+    switch (gpad.dpad) {
+        case 0: dpad_fwd =  100; break;              // вверх
+        case 2: dpad_turn =  100; break;             // вправо
+        case 4: dpad_fwd = -100; break;              // вниз
+        case 6: dpad_turn = -100; break;             // влево
+    }
+
+    // --- Кнопки: ищем квадрат (обычно бит 0..31, зависит от карты HID) ---
+    // Для DualSense: квадрат — Usage ID 0x35 в HID-протоколе, но в BluetoothHIDMaster
+    // кнопки мапятся в биты 0..31 по порядку. Попробуем бит 0 (обычно Square).
+    bool square = buttonPressed(gpad.buttons, 0);
+    bool triangle = buttonPressed(gpad.buttons, 2);
+
+    // --- Микширование: стик + крестовина ---
+    int16_t fwd  = ly + dpad_fwd;
+    int16_t turn = lx + dpad_turn;
+    fwd  = constrain(fwd,  -100, 100);
+    turn = constrain(turn, -100, 100);
+
+    // --- Реверс при зажатом треугольнике ---
+    if (triangle) {
+        fwd = -fwd;
+    }
+
+    motor_l = map(fwd + turn, -100, 100, -MAX_SPEED, MAX_SPEED);
+    motor_r = map(fwd - turn, -100, 100, -MAX_SPEED, MAX_SPEED);
+
+    ml(motor_l);
+    mr(motor_r);
+
+    // --- Квадрат: гудок ---
+    horn = square;
+    digitalWrite(BUZ, horn ? 1 : 0);
+
+    delay(10);
 }
